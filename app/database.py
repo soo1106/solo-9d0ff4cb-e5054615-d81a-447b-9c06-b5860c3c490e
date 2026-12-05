@@ -19,9 +19,11 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from .cover import minimum_cover
 from .parser import parse_lines
 
 SCHEMA = """
@@ -82,6 +84,19 @@ CREATE TABLE IF NOT EXISTS pending_items (
 CREATE TABLE IF NOT EXISTS meta (
     key               TEXT PRIMARY KEY,
     value             TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS retention_lists (
+    retention_id          TEXT PRIMARY KEY,
+    status                TEXT NOT NULL,
+    candidate_run_ids     TEXT NOT NULL,
+    target_groups_json    TEXT NOT NULL,
+    retain_run_ids        TEXT NOT NULL,
+    coverage_json         TEXT NOT NULL,
+    created_snapshot_seq  INTEGER NOT NULL,
+    confirmed_snapshot_seq INTEGER,
+    created_at            TEXT NOT NULL,
+    confirmed_at          TEXT
 );
 """
 
@@ -448,3 +463,413 @@ def run_exists(conn: sqlite3.Connection, run_id: str) -> bool:
     return conn.execute(
         "SELECT 1 FROM runs WHERE run_id = ?", (run_id,)
     ).fetchone() is not None
+
+
+# ---------------------------------------------------------------------------
+# 取证保全清单：选取 / 确认（均在单事务内基于同一时点的已入账日志）
+# ---------------------------------------------------------------------------
+
+
+class RetentionConflict(Exception):
+    """确认失败：清单已确认、确认体不匹配，或日志变化后原清单失效。"""
+
+    def __init__(self, code: str, detail: dict[str, Any]):
+        super().__init__(code)
+        self.code = code
+        self.detail = {"code": code, **detail}
+
+
+def _new_retention_id() -> str:
+    return "rt-" + uuid.uuid4().hex[:8]
+
+
+def _stack_out(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "run_id": row["run_id"],
+        "start_line": row["start_line"],
+        "terminal_line": row["terminal_line"],
+        "exception_type": row["exception_type"],
+        "exception_message": row["exception_message"],
+        "last_file": row["last_file"],
+        "last_line": row["last_line"],
+        "frames": json.loads(row["frames_json"]),
+    }
+
+
+def _fetch_coverage(
+    conn: sqlite3.Connection,
+    candidates: list[str],
+    target_keys: list[tuple[str, str, int]],
+) -> tuple[dict[str, int], dict[tuple[str, str, int], list[dict[str, Any]]]]:
+    """读当前已入账堆栈，求每个候选副本对目标组的位掩码覆盖。
+
+    必须在已 ``BEGIN IMMEDIATE`` 且 dirty 启动已重算的事务内调用。
+    """
+    key_index = {key: i for i, key in enumerate(target_keys)}
+    coverage = {run_id: 0 for run_id in candidates}
+    stacks_by_key: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+
+    if not candidates:
+        return coverage, stacks_by_key
+    placeholders = ",".join("?" for _ in candidates)
+    rows = conn.execute(
+        f"""
+        SELECT s.run_id, s.start_line, s.terminal_line, s.exception_type,
+               s.exception_message, s.last_file, s.last_line, s.frames_json,
+               g.exception_type AS g_exception_type,
+               g.last_file AS g_last_file,
+               g.last_line AS g_last_line
+          FROM stacks s
+          JOIN groups g ON g.group_id = s.group_id
+         WHERE s.run_id IN ({placeholders})
+         ORDER BY s.run_id, s.start_line
+        """,
+        candidates,
+    ).fetchall()
+    for row in rows:
+        key = (row["g_exception_type"], row["g_last_file"], row["g_last_line"])
+        bit_index = key_index.get(key)
+        if bit_index is None:
+            continue
+        coverage[row["run_id"]] |= 1 << bit_index
+        stacks_by_key.setdefault(key, []).append(_stack_out(row))
+    return coverage, stacks_by_key
+
+
+def _target_coverage_out(
+    target_groups: list[dict[str, Any]],
+    coverage: dict[str, int],
+    stacks_by_key: dict[tuple[str, str, int], list[dict[str, Any]]],
+    allowed_runs: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """组装每个目标组的覆盖情况与（限定副本内的）可查堆栈；返回 (输出, 缺失组)。"""
+    out: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    for i, target in enumerate(target_groups):
+        key = (target["exception_type"], target["last_file"], target["last_line"])
+        bit = 1 << i
+        covered_by = sorted(
+            run_id for run_id, mask in coverage.items() if mask & bit
+        )
+        investigable = [
+            stack
+            for stack in stacks_by_key.get(key, [])
+            if allowed_runs is None or stack["run_id"] in allowed_runs
+        ]
+        covered = bool(covered_by)
+        out.append(
+            {
+                "exception_type": target["exception_type"],
+                "last_file": target["last_file"],
+                "last_line": target["last_line"],
+                "covered": covered,
+                "covered_by": covered_by,
+                "investigable_stacks": investigable,
+            }
+        )
+        if not covered:
+            missing.append(dict(target))
+    return out, missing
+
+
+def select_retention(
+    conn: sqlite3.Connection,
+    candidate_run_ids: list[str],
+    target_groups: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """同一时点：重算 dirty → 求最小集合覆盖 → 落清单（覆盖不全则不落）。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _recompute_dirty(conn)
+        seq_row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'snapshot_seq'"
+        ).fetchone()
+        snapshot_seq = int(seq_row["value"])
+
+        existing = {
+            r["run_id"]
+            for r in conn.execute("SELECT run_id FROM runs").fetchall()
+        }
+        unknown = [r for r in candidate_run_ids if r not in existing]
+
+        target_keys = [
+            (t["exception_type"], t["last_file"], t["last_line"])
+            for t in target_groups
+        ]
+        coverage, stacks_by_key = _fetch_coverage(
+            conn, candidate_run_ids, target_keys
+        )
+        target_out, missing = _target_coverage_out(
+            target_groups, coverage, stacks_by_key
+        )
+
+        if missing:
+            conn.commit()
+            return {
+                "retention_id": None,
+                "status": "incomplete",
+                "snapshot_seq": snapshot_seq,
+                "candidate_run_ids": candidate_run_ids,
+                "target_groups": target_out,
+                "missing_groups": missing,
+                "retain_run_ids": [],
+                "minimum_size": None,
+                "unknown_candidate_run_ids": unknown,
+            }
+
+        universe_mask = (1 << len(target_keys)) - 1
+        chosen = minimum_cover(coverage, universe_mask)
+        assert chosen is not None  # 无缺失组时必然有解
+        retention_id = _new_retention_id()
+        now = _now()
+        conn.execute(
+            """
+            INSERT INTO retention_lists(retention_id, status, candidate_run_ids,
+                                        target_groups_json, retain_run_ids,
+                                        coverage_json, created_snapshot_seq,
+                                        confirmed_snapshot_seq, created_at,
+                                        confirmed_at)
+            VALUES (?, 'selected', ?, ?, ?, ?, ?, NULL, ?, NULL)
+            """,
+            (
+                retention_id,
+                json.dumps(candidate_run_ids, ensure_ascii=False),
+                json.dumps(target_groups, ensure_ascii=False),
+                json.dumps(chosen, ensure_ascii=False),
+                json.dumps(coverage, ensure_ascii=False),
+                snapshot_seq,
+                now,
+            ),
+        )
+        # 可查堆栈只报选中副本内的
+        target_out, _ = _target_coverage_out(
+            target_groups, coverage, stacks_by_key, allowed_runs=set(chosen)
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    return {
+        "retention_id": retention_id,
+        "status": "ready",
+        "snapshot_seq": snapshot_seq,
+        "candidate_run_ids": candidate_run_ids,
+        "target_groups": target_out,
+        "missing_groups": [],
+        "retain_run_ids": chosen,
+        "minimum_size": len(chosen),
+        "unknown_candidate_run_ids": unknown,
+    }
+
+
+def confirm_retention(
+    conn: sqlite3.Connection,
+    retention_id: str,
+    retain_run_ids: list[str],
+) -> dict[str, Any] | None:
+    """凭清单编号确认；以当前时点已入账日志重新核对覆盖与最少性。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT * FROM retention_lists WHERE retention_id = ?",
+            (retention_id,),
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            return None
+        if row["status"] == "confirmed":
+            raise RetentionConflict(
+                "already_confirmed",
+                {
+                    "retention_id": retention_id,
+                    "status": "confirmed",
+                    "reason": "清单已确认，不能重复确认",
+                },
+            )
+
+        stored_retain = json.loads(row["retain_run_ids"])
+        if set(retain_run_ids) != set(stored_retain):
+            raise RetentionConflict(
+                "retain_mismatch",
+                {
+                    "retention_id": retention_id,
+                    "expected_retain_run_ids": stored_retain,
+                    "submitted_retain_run_ids": retain_run_ids,
+                    "reason": "确认的副本与清单不一致",
+                },
+            )
+
+        _recompute_dirty(conn)
+        seq_row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'snapshot_seq'"
+        ).fetchone()
+        snapshot_seq = int(seq_row["value"])
+
+        candidates = json.loads(row["candidate_run_ids"])
+        target_groups = json.loads(row["target_groups_json"])
+        stored_coverage = {
+            run_id: int(mask)
+            for run_id, mask in json.loads(row["coverage_json"]).items()
+        }
+        target_keys = [
+            (t["exception_type"], t["last_file"], t["last_line"])
+            for t in target_groups
+        ]
+        coverage, stacks_by_key = _fetch_coverage(
+            conn, candidates, target_keys
+        )
+        # 补交可能带来清单之外的新副本：它们也参与"当前最少数量"的判定，
+        # 否则值班员无从得知已经存在更优解。
+        candidate_set = set(candidates)
+        all_run_ids = [
+            r["run_id"]
+            for r in conn.execute("SELECT run_id FROM runs").fetchall()
+        ]
+        all_coverage, _ = _fetch_coverage(conn, all_run_ids, target_keys)
+        # 只有真正带来目标组覆盖的新副本才算覆盖关系变化
+        new_coverage = {
+            run_id: mask
+            for run_id, mask in all_coverage.items()
+            if run_id not in candidate_set and mask
+        }
+        coverage_changed = (coverage != stored_coverage) or bool(new_coverage)
+        target_out, missing = _target_coverage_out(
+            target_groups, coverage, stacks_by_key
+        )
+        retain_set = set(stored_retain)
+        retain_coverage = {
+            run_id: coverage.get(run_id, 0) for run_id in stored_retain
+        }
+        # 保留副本视角下的缺失组（可能其他候选仍覆盖，但被留的副本已不行）
+        _, retain_missing = _target_coverage_out(
+            target_groups, retain_coverage, stacks_by_key,
+            allowed_runs=retain_set,
+        )
+
+        if missing:
+            raise RetentionConflict(
+                "reselect_required",
+                {
+                    "retention_id": retention_id,
+                    "status": "reselect_required",
+                    "snapshot_seq": snapshot_seq,
+                    "coverage_changed": coverage_changed,
+                    "missing_groups": missing,
+                    "reason": "日志变化后候选已不能覆盖全部目标组，请重选",
+                },
+            )
+
+        universe_mask = (1 << len(target_keys)) - 1
+        # 当前最少解以全部已入账副本为全集计算
+        current_min = minimum_cover(all_coverage, universe_mask)
+        retain_mask = 0
+        for run_id in stored_retain:
+            retain_mask |= coverage.get(run_id, 0)
+        still_covers = retain_mask == universe_mask
+        still_minimum = (
+            current_min is not None and len(current_min) == len(stored_retain)
+        )
+
+        if not (still_covers and still_minimum):
+            raise RetentionConflict(
+                "reselect_required",
+                {
+                    "retention_id": retention_id,
+                    "status": "reselect_required",
+                    "snapshot_seq": snapshot_seq,
+                    "coverage_changed": coverage_changed,
+                    "missing_groups": retain_missing,
+                    "current_minimum_size": (
+                        len(current_min) if current_min is not None else None
+                    ),
+                    "reason": "日志变化后原清单不再覆盖全部组或不再数量最少，请重选",
+                },
+            )
+
+        now = _now()
+        conn.execute(
+            "UPDATE retention_lists SET status = 'confirmed',"
+            " confirmed_snapshot_seq = ?, confirmed_at = ?"
+            " WHERE retention_id = ?",
+            (snapshot_seq, now, retention_id),
+        )
+        target_out, _ = _target_coverage_out(
+            target_groups, coverage, stacks_by_key, allowed_runs=retain_set
+        )
+        restartable = [r for r in candidates if r not in retain_set]
+        restartable_rows = conn.execute(
+            f"""
+            SELECT DISTINCT run_id, 1 AS has_stack
+              FROM stacks
+             WHERE run_id IN ({','.join('?' for _ in candidates)})
+            """,
+            candidates,
+        ).fetchall()
+        with_stack = {r["run_id"] for r in restartable_rows}
+        restartable_out = [
+            {"run_id": r, "has_complete_stack": r in with_stack}
+            for r in restartable
+        ]
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    return {
+        "retention_id": retention_id,
+        "status": "confirmed",
+        "snapshot_seq": snapshot_seq,
+        "coverage_changed": coverage_changed,
+        "retain_run_ids": stored_retain,
+        "restartable_run_ids": restartable,
+        "restartable": restartable_out,
+        "target_groups": target_out,
+        "missing_groups": [],
+        "current_minimum_size": len(stored_retain),
+        "reason": None,
+    }
+
+
+def list_retention_lists(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM retention_lists ORDER BY created_at, retention_id"
+    ).fetchall()
+    result = []
+    for row in rows:
+        targets = json.loads(row["target_groups_json"])
+        result.append(
+            {
+                "retention_id": row["retention_id"],
+                "status": row["status"],
+                "created_snapshot_seq": row["created_snapshot_seq"],
+                "confirmed_snapshot_seq": row["confirmed_snapshot_seq"],
+                "candidate_run_ids": json.loads(row["candidate_run_ids"]),
+                "retain_run_ids": json.loads(row["retain_run_ids"]),
+                "target_count": len(targets),
+                "created_at": row["created_at"],
+                "confirmed_at": row["confirmed_at"],
+            }
+        )
+    return result
+
+
+def get_retention_list(conn: sqlite3.Connection, retention_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM retention_lists WHERE retention_id = ?",
+        (retention_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "retention_id": row["retention_id"],
+        "status": row["status"],
+        "created_snapshot_seq": row["created_snapshot_seq"],
+        "confirmed_snapshot_seq": row["confirmed_snapshot_seq"],
+        "candidate_run_ids": json.loads(row["candidate_run_ids"]),
+        "retain_run_ids": json.loads(row["retain_run_ids"]),
+        "target_groups": json.loads(row["target_groups_json"]),
+        "coverage": json.loads(row["coverage_json"]),
+        "created_at": row["created_at"],
+        "confirmed_at": row["confirmed_at"],
+    }
