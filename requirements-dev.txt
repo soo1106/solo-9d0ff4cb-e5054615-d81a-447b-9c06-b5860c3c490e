@@ -1,0 +1,4 @@
+# 运行期依赖见 requirements.txt；本地测试另装：
+-r requirements.txt
+pytest==8.3.4
+httpx==0.28.1

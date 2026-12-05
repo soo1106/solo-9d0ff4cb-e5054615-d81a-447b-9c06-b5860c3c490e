@@ -1,0 +1,20 @@
+services:
+  grouper:
+    build: .
+    image: exception-grouper:latest
+    container_name: exception-grouper
+    ports:
+      - "8000:8000"
+    environment:
+      GROUPER_DB: /data/grouper.db
+    volumes:
+      - grouper-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  grouper-data:
